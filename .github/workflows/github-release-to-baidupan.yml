@@ -43,7 +43,7 @@ jobs:
           VERSION="v4.0.1"
           ARCHIVE="BaiduPCS-Go-${VERSION}-linux-amd64.zip"
           URL="https://github.com/qjfoidnh/BaiduPCS-Go/releases/download/${VERSION}/${ARCHIVE}"
-          curl -L "$URL" -o /tmp/bpcs.zip
+          curl -fsSL "$URL" -o /tmp/bpcs.zip
           mkdir -p /tmp/bpcs
           unzip -o /tmp/bpcs.zip -d /tmp/bpcs
           BPCS_BIN=$(find /tmp/bpcs -type f -name 'BaiduPCS-Go' | head -n1)
@@ -110,10 +110,10 @@ jobs:
           IFS='/' read -ra DIR_PARTS <<< "$REMOTE_DIR"
           CURRENT=""
           for part in "${DIR_PARTS[@]}"; do
-            [[ -z "$part" ]] && CURRENT="/" && continue
+            [[ -z "$part" ]] && continue
             CURRENT="${CURRENT}/${part}"
             echo "  mkdir: $CURRENT"
-            BaiduPCS-Go mkdir "$CURRENT" || true
+            BaiduPCS-Go mkdir "$CURRENT" >/dev/null 2>&1 || true
           done
           echo "  Verify: $(BaiduPCS-Go ls "$REMOTE_DIR" 2>&1 | head -1)"
 
@@ -140,11 +140,13 @@ jobs:
             SIZE_MB=$((SIZE / 1024 / 1024))
             echo "==> [$IDX/$TOTAL] Downloading: $FILENAME (${SIZE_MB}MB)"
             rm -f -- "$FILENAME"
-            if ! retry curl -L --progress-bar -o "$FILENAME" "$URL"; then
+            DL_START=$SECONDS
+            # -sS 关闭进度条避免刷屏
+            if ! retry curl -sSL -o "$FILENAME" "$URL"; then
               echo "    Download failed: $FILENAME" >&2
               exit 1
             fi
-            echo "    OK: $FILENAME ($(stat -c '%s' "$FILENAME" | awk '{printf "%.0fMB", $1/1024/1024}'))"
+            echo "    OK: $FILENAME ($(stat -c '%s' "$FILENAME" | awk '{printf "%.0fMB", $1/1024/1024}')) in $((SECONDS-DL_START))s"
           done < /tmp/assets.txt
 
           echo ""
@@ -161,15 +163,17 @@ jobs:
             base="${first_part%.001}"
             echo "  Split group: $base"
             echo "  Extracting from $first_part ..."
-            rm -rf /tmp/extract_out
-            if ! 7z x -y "$first_part" -o/tmp/extract_out; then
+            # 每组分卷解压到独立目录，避免第二组解压时删掉第一组的产物
+            extract_dir="/tmp/extract_out/${base}"
+            rm -rf "$extract_dir"
+            if ! 7z x -y "$first_part" -o"$extract_dir" >/dev/null; then
               echo "  ERROR: 7z extraction failed for $base" >&2
               exit 1
             fi
             while IFS= read -r ef; do
               upload_files+=("$ef")
               echo "  Extracted: $(basename "$ef")"
-            done < <(find /tmp/extract_out -maxdepth 1 -type f -printf '%p\n' | sort)
+            done < <(find "$extract_dir" -maxdepth 1 -type f -printf '%p\n' | sort)
           done
 
           # 非分卷文件直接加入上传列表
@@ -183,13 +187,20 @@ jobs:
           echo "=== Step 3: Upload to Baidu Pan ==="
           echo "  Files to upload: ${#upload_files[@]}"
           for f in "${upload_files[@]}"; do
-            size_mb=$(stat -c '%s' "$f" 2>/dev/null | awk '{printf "%.0f", $1/1024/1024}')
-            echo "  Uploading: $f (${size_mb}MB)"
-            if ! retry BaiduPCS-Go upload --norapid --policy overwrite "$f" "$REMOTE_DIR/"; then
-              echo "  ERROR: Upload failed: $f" >&2
+            if [[ ! -f "$f" ]]; then
+              echo "  ERROR: file missing before upload: $f" >&2
               exit 1
             fi
-            echo "  OK: $f"
+            size_mb=$(( $(stat -c '%s' "$f") / 1024 / 1024 ))
+            echo "  Uploading: $f (${size_mb}MB)"
+            UP_START=$SECONDS
+            # 进度输出重定向到日志文件，失败时才打印，避免进度条刷屏
+            if ! retry sh -c 'BaiduPCS-Go upload --norapid --policy overwrite "$1" "$2/" >/tmp/bpcs_upload.log 2>&1' _ "$f" "$REMOTE_DIR"; then
+              echo "  ERROR: Upload failed: $f" >&2
+              tr '\r' '\n' < /tmp/bpcs_upload.log | grep -v '^[[:space:]]*$' | tail -20 >&2
+              exit 1
+            fi
+            echo "  OK: $f ($((SECONDS-UP_START))s)"
             rm -f -- "$f"
           done
 
