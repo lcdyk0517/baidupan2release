@@ -1,0 +1,567 @@
+name: Build dArsOS
+run-name: >-
+  dArsOS · ${{ inputs.actionpi && 'ActionPi' || '' }}
+  ${{ inputs.v20 && 'V20' || '' }}
+  ${{ inputs.v90s && 'V90S' || '' }}
+  ${{ inputs.brick && 'BRICK' || '' }}
+  ${{ inputs.tsp && 'TSP' || '' }}
+  ${{ inputs.tsps && 'TSPS' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      actionpi:
+        description: "ActionPi · A527"
+        type: boolean
+        default: true
+      v20:
+        description: "V20 · A133P"
+        type: boolean
+        default: false
+      v90s:
+        description: "V90S · A133P（实验）"
+        type: boolean
+        default: false
+      brick:
+        description: "TrimUI Brick · A133P（实验）"
+        type: boolean
+        default: false
+      tsp:
+        description: "TrimUI Smart Pro · A133P（实验）"
+        type: boolean
+        default: false
+      tsps:
+        description: "TrimUI Smart Pro S · A523（实验）"
+        type: boolean
+        default: false
+      environment_cache:
+        description: "复用编译环境（取消勾选将重建并刷新缓存）"
+        type: boolean
+        default: true
+      rebuild:
+        description: "强制重编（可选，留空复用缓存，如 mame ppsspp）"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-darsos-image
+  cancel-in-progress: false
+
+env:
+  # Ubuntu 26.04 ships CMake 4.x; many vendored CMakeLists still declare
+  # cmake_minimum_required below 3.5 (e.g. SDL2), so allow configuring them.
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  JOBS: "4"
+  LTO_JOBS: "2"
+  SOURCE_REF: ${{ vars.DARSOS_REF || 'main' }}
+  # V20 and V90S use eight rates by default. Set the repository variable to 4 or 576 for a fallback.
+  POWKIDDY_DMC: ${{ vars.POWKIDDY_DMC || '8' }}
+  REUSE_ENV: ${{ inputs.environment_cache }}
+  RELEASE_REPO: ${{ vars.DARSOS_RELEASE_REPO || github.repository }}
+  CACHE_REPO: ${{ github.repository }}
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      release_id: ${{ steps.draft.outputs.id }}
+      sha: ${{ steps.target.outputs.sha }}
+      devices: ${{ steps.target.outputs.devices }}
+      builders: ${{ steps.target.outputs.builders }}
+      groups: ${{ steps.target.outputs.groups }}
+    steps:
+      - name: Select devices
+        id: targets
+        shell: bash
+        env:
+          ACTIONPI: ${{ inputs.actionpi }}
+          V90S: ${{ inputs.v90s }}
+          BRICK: ${{ inputs.brick }}
+          TSP: ${{ inputs.tsp }}
+          TSPS: ${{ inputs.tsps }}
+          V20: ${{ inputs.v20 }}
+        run: |
+          set -euo pipefail
+          devices=()
+          if [[ "$ACTIONPI" == true ]]; then devices+=(a527-actionpi); fi
+          if [[ "$V20" == true ]]; then devices+=(a133-v20); fi
+          if [[ "$V90S" == true ]]; then devices+=(a133-v90s); fi
+          if [[ "$BRICK" == true ]]; then devices+=(a133-brick); fi
+          if [[ "$TSP" == true ]]; then devices+=(a133-tsp); fi
+          if [[ "$TSPS" == true ]]; then devices+=(a527-tsps); fi
+          (( ${#devices[@]} )) || { echo "::error::请选择至少一个设备"; exit 1; }
+          echo "devices=$(jq -cn --args '$ARGS.positional' "${devices[@]}")" >> "$GITHUB_OUTPUT"
+
+      - name: Check required secrets
+        shell: bash
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          SCREENSCRAPER_DEV_LOGIN: ${{ secrets.SCREENSCRAPER_DEV_LOGIN }}
+          GAMESDB_APIKEY: ${{ secrets.GAMESDB_APIKEY }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for secret in GH_PAT SCREENSCRAPER_DEV_LOGIN GAMESDB_APIKEY; do
+            if [[ -z "${!secret:-}" ]]; then
+              case "$secret" in
+                GH_PAT) why="checks out the private repo lcdyk0517/dArsOS" ;;
+                *) why="is required to build EmulationStation from source" ;;
+              esac
+              echo "ERROR: Secrets.$secret is missing from this repository; it $why." >&2
+              missing=1
+            fi
+          done
+          [[ "$missing" = 0 ]] || exit 1
+
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          persist-credentials: false
+
+      - name: Resolve dArsOS revision and device configuration
+        uses: actions/checkout@v4
+        with:
+          repository: lcdyk0517/dArsOS
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.GH_PAT }}
+          path: target
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/*.sh
+            /devices/*/*.sh
+            /devices/*/common/defaults.sh
+            /devices/a133/common/powkiddy/dfs.sh
+            /devices/*/common/trimui/profile.sh
+            /devices/*/*/device.sh
+
+      - name: Prepare device caches and build matrices
+        id: target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEVICES: ${{ steps.targets.outputs.devices }}
+        run: |
+          set -euo pipefail
+          echo "sha=$(git -C target rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          script="$PWD/ci/.github/scripts/libretro_cores.sh"
+          target_file=$(mktemp)
+          # Isolate the variables exported by each board's configuration.
+          for device in $(jq -r '.[]' <<<"$DEVICES"); do
+            (
+              export DARSOS_DEVICE="$device"
+              source target/scripts/utils.sh
+              [[ "$DEVICE" == "$device" && "$SOC" == "${device%%-*}" ]]
+              [[ "$BUILD_SOFTWARE" == 1 && "$BUILD_EMULATORS" == 1 ]]
+              export CACHE_TAG="darsos-core-cache-$SOC"
+              cache=$(bash "$script" cache-ensure)
+              groups=$(bash "$script" groups)
+              jq -cn --arg device "$device" --arg cache "$cache" --arg image "$IMAGE_NAME" \
+                --argjson groups "$groups" \
+                '{device:$device,cache:$cache,image:$image,groups:$groups}'
+            ) >> "$target_file"
+          done
+          targets=$(jq -cs . "$target_file")
+          echo "devices=$targets" >> "$GITHUB_OUTPUT"
+          # Boards on the same SoC share emulator inputs and output paths.
+          # Avoid two writers for the same cache. Assemble each image.
+          builders=$(jq -c 'unique_by(.cache)' <<<"$targets")
+          echo "builders=$builders" >> "$GITHUB_OUTPUT"
+          echo "groups=$(jq -c '[.[] | {device, cache, group: range(.groups)}]' <<<"$builders")" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare one draft for all selected images
+        id: draft
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          TARGETS: ${{ steps.target.outputs.devices }}
+          SOURCE_SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_REPO" == "$GITHUB_REPOSITORY" ]]; then
+            export GH_TOKEN="$GITHUB_TOKEN"
+          else
+            [[ -n "${GH_PAT:-}" ]] || { echo "ERROR: GH_PAT required for release repo $RELEASE_REPO" >&2; exit 1; }
+            export GH_TOKEN="$GH_PAT"
+          fi
+
+          jq -e 'length > 0 and (map(.image) | unique | length) == length' <<<"$TARGETS" >/dev/null
+          tag="darsos-$GITHUB_RUN_NUMBER"
+          api="repos/$RELEASE_REPO/releases"
+          existing=$(gh api --paginate "$api?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") | [.id, .draft] | @tsv")
+          if [[ -z "$existing" ]]; then
+            notes=$(mktemp)
+            {
+              echo "Source: lcdyk0517/dArsOS @ $SOURCE_SHA ($SOURCE_REF)"
+              echo "Workflow: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+              echo
+              jq -r '.[] | "- \(.device) — \(.image)"' <<<"$TARGETS"
+              echo
+              echo 'Download the files for one device. For split images, put all parts in one directory and run `7z x IMAGE.xz.7z.001` first. Then run `xz -dk IMAGE.xz`, replacing IMAGE with the filename above.'
+            } > "$notes"
+            id=$(gh api -X POST "$api" -f "tag_name=$tag" -f "name=dArsOS #$GITHUB_RUN_NUMBER" \
+              -F "body=@$notes" -F draft=true --jq .id)
+          elif [[ "$existing" =~ ^([0-9]+)[[:blank:]]true$ ]]; then
+            id=${BASH_REMATCH[1]}
+          else
+            echo "::error::Expected a single draft for $tag, found $existing"
+            exit 1
+          fi
+          [[ "$id" =~ ^[0-9]+$ ]]
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "Shared draft: $RELEASE_REPO / $tag (id $id)" >> "$GITHUB_STEP_SUMMARY"
+
+  cores:
+    name: ${{ matrix.device }} · libretro cores, group ${{ matrix.group }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      # A broken core must not cancel the other groups: each group caches
+      # everything it builds, so a re-run only rebuilds what failed.
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.groups) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DARSOS_DEVICE: ${{ matrix.device }}
+      CACHE_RELEASE_ID: ${{ matrix.cache }}
+      REBUILD: ${{ inputs.rebuild }}
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          persist-credentials: false
+
+      - name: Checkout private dArsOS repository
+        uses: actions/checkout@v4
+        with:
+          repository: lcdyk0517/dArsOS
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.GH_PAT }}
+          path: a527-debian
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Plan this group's cores
+        working-directory: a527-debian
+        shell: bash
+        run: |
+          set -euo pipefail
+          cores="$(bash ../ci/.github/scripts/libretro_cores.sh plan "${{ matrix.group }}")"
+          echo "group ${{ matrix.group }} builds $(wc -l <<<"$cores") cores:"
+          echo "$cores"
+
+      - name: Restore cached libretro cores
+        id: restored
+        working-directory: a527-debian
+        shell: bash
+        run: bash ../ci/.github/scripts/libretro_cores.sh restore --group "${{ matrix.group }}"
+
+      - name: Set up build environment
+        if: steps.restored.outputs.complete != 'true'
+        uses: ./ci/.github/actions/darsos-setup
+
+      - name: Build libretro cores
+        working-directory: a527-debian
+        shell: bash
+        run: bash ../ci/.github/scripts/libretro_cores.sh build --group "${{ matrix.group }}"
+
+  standalone:
+    name: ${{ matrix.device }} · Standalone emulators
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.builders) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DARSOS_DEVICE: ${{ matrix.device }}
+      CACHE_RELEASE_ID: ${{ matrix.cache }}
+      REBUILD: ${{ inputs.rebuild }}
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          persist-credentials: false
+
+      - name: Checkout private dArsOS repository
+        uses: actions/checkout@v4
+        with:
+          repository: lcdyk0517/dArsOS
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.GH_PAT }}
+          path: a527-debian
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up build environment
+        uses: ./ci/.github/actions/darsos-setup
+        with:
+          save-tools: ${{ strategy.job-index == 0 }}
+
+      - name: Restore cached standalone emulators
+        working-directory: a527-debian
+        shell: bash
+        run: bash ../ci/.github/scripts/standalone_emulators.sh restore
+
+      - name: Build standalone emulators
+        working-directory: a527-debian
+        env:
+          # EmulationStation compiles the scraper credentials in; the cache
+          # cannot see when they change (use the "rebuild" input for that).
+          SCREENSCRAPER_SOFTNAME: dArsOS_EmulationStation
+          SCREENSCRAPER_DEV_LOGIN: ${{ secrets.SCREENSCRAPER_DEV_LOGIN }}
+          GAMESDB_APIKEY: ${{ secrets.GAMESDB_APIKEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only the emulators missing from the cache are built; each one is
+          # cached as soon as it is done.
+          bash ../ci/.github/scripts/standalone_emulators.sh build
+          df -h /
+
+  image:
+    name: ${{ matrix.device }} · Assemble and upload image
+    # Each image can rebuild missing components if another matrix job failed.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    needs: [prepare, cores, standalone]
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.devices) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DARSOS_DEVICE: ${{ matrix.device }}
+      CACHE_RELEASE_ID: ${{ matrix.cache }}
+      REBUILD: ${{ inputs.rebuild }}
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          persist-credentials: false
+
+      - name: Checkout private dArsOS repository
+        uses: actions/checkout@v4
+        with:
+          repository: lcdyk0517/dArsOS
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.GH_PAT }}
+          path: a527-debian
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up build environment
+        uses: ./ci/.github/actions/darsos-setup
+
+      - name: Prepare the boot chain and the partition table
+        working-directory: a527-debian
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Newer GCC rejects the A133 vendor tree’s -march=armv5.
+          if [[ $DARSOS_DEVICE == a133-* ]]; then
+            export UBOOT_CROSS_COMPILE=/opt/toolchains/gcc-arm-9.2-2019.12-x86_64-arm-none-linux-gnueabihf/bin/arm-none-linux-gnueabihf-
+            "${UBOOT_CROSS_COMPILE}gcc" --version
+          fi
+          # Older refs and the stock 576 MHz profile use the bundled SCP.
+          if [[ $DARSOS_DEVICE == a133-v20 || $DARSOS_DEVICE == a133-v90s ]] &&
+             (source scripts/utils.sh && declare -F board_prepare_boot_firmware >/dev/null); then
+            sudo apt-get install -y --no-install-recommends python3-unicorn lib32z1
+            export PATH="/usr/bin:$PATH"
+            python3 -c 'import unicorn'
+            # Pin the OpenRISC linker used for the byte-checked SCP build.
+            deb=binutils-or1k-elf_2.46-3ubuntu2+1.0.13build1_amd64.deb
+            curl -fsSL --retry 3 "https://archive.ubuntu.com/ubuntu/pool/universe/b/binutils-or1k-elf/$deb" -o "$RUNNER_TEMP/$deb"
+            echo "a9d405f4d1471b09dd2689aaa1f82a901b5327bc400b7709fdb3e1f344c00938  $RUNNER_TEMP/$deb" | sha256sum -c -
+            dpkg-deb -x "$RUNNER_TEMP/$deb" "$RUNNER_TEMP/or1k"
+            export OR1K_TOOLS="$RUNNER_TEMP/or1k/usr/bin"
+            "$OR1K_TOOLS/or1k-elf-ld" --version
+          fi
+          ./scripts/build_uboot.sh
+          ./scripts/setup_partition.sh
+
+      - name: Restore cached standalone emulators
+        working-directory: a527-debian
+        shell: bash
+        run: bash ../ci/.github/scripts/standalone_emulators.sh restore
+
+      - name: Build any standalone emulators missing from the cache
+        working-directory: a527-debian
+        env:
+          SCREENSCRAPER_SOFTNAME: dArsOS_EmulationStation
+          SCREENSCRAPER_DEV_LOGIN: ${{ secrets.SCREENSCRAPER_DEV_LOGIN }}
+          GAMESDB_APIKEY: ${{ secrets.GAMESDB_APIKEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Every emulator should have come from the cache; this only builds
+          # what a failed or skipped standalone job left behind.
+          bash ../ci/.github/scripts/standalone_emulators.sh build
+
+      - name: Restore cached libretro cores
+        working-directory: a527-debian
+        shell: bash
+        run: bash ../ci/.github/scripts/libretro_cores.sh restore --all
+
+      - name: Build any libretro cores missing from the cache
+        working-directory: a527-debian
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Every core should have come from the cache; this only builds what
+          # a failed or skipped core job left behind.
+          bash ../ci/.github/scripts/libretro_cores.sh build --all
+
+      - name: Install libretro cores into rootfs
+        working-directory: a527-debian
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/install_device_cores.sh
+          # Free core build trees; only out/ was needed for installation.
+          find package/libretro -mindepth 2 -maxdepth 2 -type d \
+            \( -name out -o -name build -o -name src \) -prune -exec rm -rf {} +
+          df -h /
+
+      - name: Install standalone emulators into rootfs
+        working-directory: a527-debian
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/utils.sh
+          bash scripts/install_emulationstation.sh "$CHROOT_DIR"
+          bash scripts/install_emulators.sh "$CHROOT_DIR"
+
+      - name: Build kernel and install modules
+        working-directory: a527-debian
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build_kernel.sh
+          df -h /
+
+      - name: Write disk image
+        working-directory: a527-debian
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="${{ matrix.image }}"
+          ./scripts/write_image.sh
+          ls -lh "$IMAGE"
+          df -h /
+
+      - name: Compress image and generate checksums
+        working-directory: a527-debian
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The image is named by the device (e.g. a527-debian.img).
+          IMAGE="${{ matrix.image }}"
+          # write_image.sh unmounted the chroot; never delete through a live mount.
+          source scripts/utils.sh
+          root="$(realpath "$CHROOT_DIR")"
+          [[ "$root" == "$PWD/out/$DEVICE/full/rootfs" ]] || exit 1
+          [[ "$(realpath "$DEVICE_OUT")" == "$PWD/out/$DEVICE" ]] || exit 1
+          left="$(awk -v r="$DEVICE_OUT" -v p="$DEVICE_OUT/" 'index($5, p) == 1 || $5 == r { print $5 }' /proc/self/mountinfo)"
+          if [ -n "$left" ]; then
+            echo "ERROR: mounts left under $DEVICE_OUT:" >&2
+            echo "$left" >&2
+            exit 1
+          fi
+          # Remove intermediate rootfs, kernel and sysroot files before
+          # compressing. The Debian staging tree contains root-owned files.
+          sudo rm -rf -- "$DEVICE_OUT" deps package/sdl2 package/sdl3 package/sdl3_ttf
+          df -h /
+
+          sha256sum "$IMAGE" > "$IMAGE.sha256"
+
+          image_size=$(stat -c %s "$IMAGE")
+          xz -5 -T0 -c "$IMAGE" > "$IMAGE.xz"
+          xz_size=$(stat -c %s "$IMAGE.xz")
+          rm -f "$IMAGE"
+          parts=("$IMAGE.xz")
+          if (( xz_size > 1900 * 1024 * 1024 )); then
+            # Store the already compressed stream without recompressing.
+            7z a -t7z -mx=0 -v1900m "$IMAGE.xz.7z" "$IMAGE.xz"
+            parts=("$IMAGE".xz.7z.[0-9]*)
+            [[ -f "$IMAGE.xz.7z.001" ]]
+            rm -f "$IMAGE.xz"
+          fi
+          for p in "${parts[@]}"; do
+            sz=$(stat -c %s "$p")
+            echo "Part $p: $sz bytes"
+            if (( sz >= 2147483648 )); then
+              echo "ERROR: release asset exceeds GitHub 2GB limit: $p" >&2
+              exit 1
+            fi
+          done
+
+          sha256sum "${parts[@]}" >> "$IMAGE.sha256"
+
+          {
+            echo "DArsOS image build"
+            echo "device: ${{ env.DARSOS_DEVICE }}"
+            echo "source: lcdyk0517/dArsOS @ ${{ needs.prepare.outputs.sha }}"
+            echo "ref: $SOURCE_REF"
+            echo "workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "image_size_bytes: $image_size"
+            echo "xz_size_bytes: $xz_size"
+            echo "parts: ${parts[*]}"
+          } > "$DARSOS_DEVICE-BUILD-INFO.txt"
+
+          cat "$IMAGE.sha256"
+          df -h /
+
+      - name: Upload device assets to the shared draft
+        working-directory: a527-debian
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          ASSET_RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          IMAGE: ${{ matrix.image }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_REPO" == "$GITHUB_REPOSITORY" ]]; then
+            export GH_TOKEN="$GITHUB_TOKEN"
+          else
+            [[ -n "${GH_PAT:-}" ]] || { echo "ERROR: GH_PAT required for release repo $RELEASE_REPO" >&2; exit 1; }
+            export GH_TOKEN="$GH_PAT"
+          fi
+
+          export ASSET_REPO="$RELEASE_REPO"
+          api="repos/$ASSET_REPO/releases/${ASSET_RELEASE_ID:?}"
+          [[ $(gh api "$api" --jq 'select(.draft) | .tag_name') == "darsos-$GITHUB_RUN_NUMBER" ]]
+          shopt -s nullglob
+          parts=("$IMAGE".xz.7z.[0-9]*)
+          if [[ -f "$IMAGE.xz" ]]; then parts=("$IMAGE.xz"); fi
+          (( ${#parts[@]} > 0 ))
+          for f in "${parts[@]}" "$DARSOS_DEVICE-BUILD-INFO.txt" "$IMAGE.sha256"; do
+            bash ../ci/.github/scripts/libretro_cores.sh upload "$PWD/$f"
+          done
+          # A rerun may produce fewer volumes or switch between split and plain XZ.
+          assets=$(gh api --paginate "$api/assets?per_page=100" --jq '.[] | [.id, .name] | @tsv')
+          while IFS=$'\t' read -r id name; do
+            case "$name" in
+              "$IMAGE.xz"|"$IMAGE.xz.7z."[0-9]*)
+                if [[ ! -f "$name" ]]; then
+                  gh api -X DELETE "repos/$ASSET_REPO/releases/assets/$id"
+                fi ;;
+            esac
+          done <<<"$assets"

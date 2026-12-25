@@ -1,0 +1,225 @@
+name: Set up dArsOS build environment
+description: >-
+  Prepares a GitHub runner for building dArsOS: frees disk space, installs the
+  build dependencies, ARM cross toolchains, Rust and qemu-user binfmt, then
+  bootstraps the Debian rootfs and builds the SDL libraries and cross sysroots
+  that every later build step needs. Expects the dArsOS checkout at
+  <workspace>/a527-debian.
+inputs:
+  save-tools:
+    description: Single writer for the shared host toolchain cache
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Free disk space
+      if: github.job == 'image'
+      shell: bash
+      run: |
+        set -euxo pipefail
+        df -h /
+        sudo rm -rf \
+          /usr/share/dotnet \
+          /opt/ghc \
+          /opt/hostedtoolcache \
+          /usr/local/lib/android \
+          /usr/local/share/boost \
+          /usr/local/share/chromium \
+          /opt/google \
+          /usr/share/swift \
+          /usr/local/.ghcup \
+          /opt/microsoft/msedge \
+          /usr/local/share/powershell
+        sudo apt-get clean
+        # The image also exports Android SDK/NDK paths inside the tree just
+        # removed, and MAME's Makefile.libretro checks ANDROID_NDK_HOME for
+        # every target: clear them for the rest of the job.
+        for var in ANDROID_NDK_HOME ANDROID_NDK_ROOT ANDROID_NDK_LATEST_HOME \
+          ANDROID_HOME ANDROID_SDK_ROOT; do
+          echo "$var=" >> "$GITHUB_ENV"
+        done
+        df -h /
+
+    - name: Install build dependencies
+      shell: bash
+      run: |
+        set -euxo pipefail
+        sudo apt-get update
+        # ccache keeps the compiled objects between runs (see
+        # .github/scripts/cache_release.sh).
+        sudo apt-get install -y --no-install-recommends \
+          build-essential gcc g++ make cmake ninja-build pkg-config ccache \
+          autoconf automake libtool bison flex bc \
+          libssl-dev libelf-dev libncurses-dev libgmp-dev libmpc-dev \
+          cc65 python3 perl git curl wget ca-certificates \
+          xz-utils zstd p7zip-full zip unzip dos2unix gettext \
+          debootstrap qemu-user-binfmt binfmt-support kmod \
+          u-boot-tools btrfs-progs dosfstools exfatprogs mtools e2fsprogs \
+          cpio rsync patchelf gcc-arm-linux-gnueabihf device-tree-compiler
+        ccache --version
+        df -h /
+
+    - name: Prepare toolchain directory
+      shell: bash
+      run: sudo install -d -o "$USER" /opt/toolchains
+
+    - name: Restore ARM cross toolchains
+      if: env.REUSE_ENV == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: /opt/toolchains
+        key: arm-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/.github/actions/darsos-setup/action.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          arm-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/.github/actions/darsos-setup/action.yml') }}-
+
+    - name: Check ARM cross toolchains
+      id: check
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd /opt/toolchains
+        if [[ "$REUSE_ENV" == true ]] && arm-gnu-toolchain-13.3.rel1-x86_64-aarch64-none-linux-gnu/bin/aarch64-none-linux-gnu-gcc --version &&
+           gcc-arm-9.2-2019.12-x86_64-arm-none-linux-gnueabihf/bin/arm-none-linux-gnueabihf-gcc --version &&
+           arm-gnu-toolchain-13.3.rel1-x86_64-arm-none-linux-gnueabihf/bin/arm-none-linux-gnueabihf-g++ --version; then
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install ARM cross toolchains
+      if: steps.check.outputs.ready != 'true'
+      shell: bash
+      run: |
+        set -euxo pipefail
+        # Match the versions used by the A527 build scripts and wrappers:
+        # - aarch64: Arm GNU Toolchain 13.3.rel1 (aarch64-none-linux-gnu)
+        # - armhf:   GCC Linaro 9.2-2019.12 (arm-none-linux-gnueabihf)
+        # - armhf again for the recipes that need C++20 (hbmame32), which ask
+        #   for it through A527_CROSS_PREFIX32: Arm GNU Toolchain 13.3.rel1
+        #   (arm-none-linux-gnueabihf)
+        sudo mkdir -p /opt/toolchains
+        cd /opt/toolchains
+        base=https://developer.arm.com/-/media/Files/downloads
+        curl -fL --retry 3 --retry-delay 3 -o /tmp/aarch64-toolchain.tar.xz \
+          "$base/gnu/13.3.rel1/binrel/arm-gnu-toolchain-13.3.rel1-x86_64-aarch64-none-linux-gnu.tar.xz"
+        curl -fL --retry 3 --retry-delay 3 -o /tmp/armhf-toolchain.tar.xz \
+          "$base/gnu-a/9.2-2019.12/binrel/gcc-arm-9.2-2019.12-x86_64-arm-none-linux-gnueabihf.tar.xz"
+        curl -fL --retry 3 --retry-delay 3 -o /tmp/armhf13-toolchain.tar.xz \
+          "$base/gnu/13.3.rel1/binrel/arm-gnu-toolchain-13.3.rel1-x86_64-arm-none-linux-gnueabihf.tar.xz"
+        for t in aarch64 armhf armhf13; do
+          sudo tar -xJf "/tmp/$t-toolchain.tar.xz" -C /opt/toolchains
+          rm -f "/tmp/$t-toolchain.tar.xz"
+        done
+        /opt/toolchains/arm-gnu-toolchain-13.3.rel1-x86_64-aarch64-none-linux-gnu/bin/aarch64-none-linux-gnu-gcc --version | head -n1
+        /opt/toolchains/gcc-arm-9.2-2019.12-x86_64-arm-none-linux-gnueabihf/bin/arm-none-linux-gnueabihf-gcc --version | head -n1
+        /opt/toolchains/arm-gnu-toolchain-13.3.rel1-x86_64-arm-none-linux-gnueabihf/bin/arm-none-linux-gnueabihf-g++ --version | head -n1
+        df -h /
+
+    - name: Cache ARM cross toolchains
+      if: inputs.save-tools == 'true' && steps.check.outputs.ready != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: /opt/toolchains
+        key: arm-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/.github/actions/darsos-setup/action.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+    - name: Install Rust and aarch64 target
+      shell: bash
+      run: |
+        set -euxo pipefail
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          # shellcheck disable=SC1090
+          source "$HOME/.cargo/env"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        fi
+        rustup target add aarch64-unknown-linux-gnu
+        rustc --version
+        cargo --version
+        rustup target list --installed
+
+    - name: Enable qemu-user binfmt
+      shell: bash
+      run: |
+        set -euxo pipefail
+        # Ubuntu's qemu-user-binfmt ships /usr/bin/qemu-aarch64 (static-pie)
+        # without the traditional *-static symlink name expected by scripts.
+        for b in qemu-aarch64 qemu-arm; do
+          if [[ ! -e "/usr/bin/${b}-static" && -x "/usr/bin/${b}" ]]; then
+            sudo ln -sf "/usr/bin/${b}" "/usr/bin/${b}-static"
+          fi
+        done
+        sudo update-binfmts --enable qemu-aarch64 || true
+        sudo update-binfmts --enable qemu-arm || true
+        if [[ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]]; then
+          sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc || true
+          for name in qemu-aarch64 qemu-arm; do
+            if [[ ! -e "/proc/sys/fs/binfmt_misc/$name" && -f "/usr/lib/binfmt.d/$name.conf" ]]; then
+              sudo sh -c "cat /usr/lib/binfmt.d/$name.conf > /proc/sys/fs/binfmt_misc/register" || true
+            fi
+          done
+        fi
+        ls -la /usr/bin/qemu-aarch64 /usr/bin/qemu-aarch64-static /usr/bin/qemu-arm-static || true
+        ls -la /proc/sys/fs/binfmt_misc || true
+
+    - name: Restore target SDK
+      if: github.job != 'image' && env.REUSE_ENV == 'true'
+      id: sdk
+      shell: bash
+      working-directory: a527-debian
+      run: |
+        bash "$GITHUB_ACTION_PATH/../../scripts/build_environment.sh" restore ||
+          echo "::warning::SDK cache unavailable, rebuilding locally"
+
+    - name: Bootstrap Debian rootfs
+      if: steps.sdk.outputs.hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$GITHUB_WORKSPACE/a527-debian"
+        ./scripts/bootstrap_rootfs.sh
+
+    - name: Build SDL2, SDL3 and cross sysroots
+      if: steps.sdk.outputs.hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$GITHUB_WORKSPACE/a527-debian"
+        source scripts/utils.sh
+        if [[ "$SOFTWARE_32BIT" == 1 ]]; then bash package/toolchain/build_sysroot32.sh; fi
+        if ! bash package/sdl2/build.sh; then
+          echo "=== $DEVICE_OUT/package/sdl2/sdl2-cmake.log ===" >&2
+          tail -n 120 "$DEVICE_OUT/package/sdl2/sdl2-cmake.log" >&2 || true
+          echo "=== $DEVICE_OUT/package/sdl2/sdl2-build.log ===" >&2
+          tail -n 120 "$DEVICE_OUT/package/sdl2/sdl2-build.log" >&2 || true
+          exit 1
+        fi
+        if [[ "$SOFTWARE_32BIT" == 1 ]] && ! bash package/sdl2/build32.sh; then
+          echo "=== $DEVICE_OUT/package/sdl2/sdl2-armhf-cmake.log ===" >&2
+          tail -n 120 "$DEVICE_OUT/package/sdl2/sdl2-armhf-cmake.log" >&2 || true
+          echo "=== $DEVICE_OUT/package/sdl2/sdl2-armhf-build.log ===" >&2
+          tail -n 120 "$DEVICE_OUT/package/sdl2/sdl2-armhf-build.log" >&2 || true
+          exit 1
+        fi
+        if [[ "$USE_SDL3" == 1 ]] && ! bash package/sdl3/build.sh; then
+          echo "=== $DEVICE_OUT/package/sdl3/sdl3-cmake.log ===" >&2
+          tail -n 120 "$DEVICE_OUT/package/sdl3/sdl3-cmake.log" >&2 || true
+          echo "=== $DEVICE_OUT/package/sdl3/sdl3-build.log ===" >&2
+          tail -n 120 "$DEVICE_OUT/package/sdl3/sdl3-build.log" >&2 || true
+          exit 1
+        fi
+        bash package/toolchain/build_sysroot.sh
+        if [[ "$USE_SDL3" == 1 ]] && ! bash package/sdl3_ttf/build.sh; then
+          echo "=== $DEVICE_OUT/package/sdl3_ttf/cmake.log ===" >&2
+          tail -n 120 "$DEVICE_OUT/package/sdl3_ttf/cmake.log" >&2 || true
+          echo "=== $DEVICE_OUT/package/sdl3_ttf/build.log ===" >&2
+          tail -n 120 "$DEVICE_OUT/package/sdl3_ttf/build.log" >&2 || true
+          exit 1
+        fi
+        df -h /
+
+    - name: Cache target SDK
+      if: github.job == 'standalone' && steps.sdk.outputs.hit != 'true'
+      shell: bash
+      working-directory: a527-debian
+      run: |
+        bash "$GITHUB_ACTION_PATH/../../scripts/build_environment.sh" save ||
+          echo "::warning::Could not update the SDK cache"
