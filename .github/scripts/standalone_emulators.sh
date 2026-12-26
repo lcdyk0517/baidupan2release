@@ -156,7 +156,10 @@ common_inputs() { # what every standalone emulator is built against
         profile=$(realpath --relative-to="$ROOT" "${EMULATOR_PROFILE:-$DEVICE_DIR/device.sh}")
         input_files "devices/$SOC/soc.sh $profile ${profile%/*}/patches $sdl2 package/display/darsos_panel.h"
         if [[ ${A133_KMS_ONLY:-0} == 1 ]]; then
-            input_files "devices/a133/common/kms.sh devices/a133/common/kms/build-sdl2.sh devices/a133/common/kms/sdl2-v20-kms.patch"
+            # The checked-out SoC profile selects the SDL2 KMS patch.
+            local kms_patch
+            kms_patch=$(realpath --relative-to="$ROOT" "$SDL2_PATCH")
+            input_files "devices/a133/common/kms.sh devices/a133/common/kms/build-sdl2.sh $kms_patch"
         fi
     fi
     echo "$FORMAT"

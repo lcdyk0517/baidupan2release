@@ -384,12 +384,27 @@ jobs:
           # Earlier source revisions use the original fbdev stack.
           if [[ ${A133_KMS_ONLY:-0} == 1 ]]; then
             bash scripts/install_a133_display.sh
-            native="$CHROOT_DIR/usr/local/lib/darsos-v20-native"
-            test -s "$native/darsos_a133_gbm.so"
-            test "$native/libpvrNULL_WSEGL.so" -ef "$native/darsos_a133_gbm.so"
-            test -s "$native/libSDL2-2.0.so.0"
-            test -s "$CHROOT_DIR/usr/lib/aarch64-linux-gnu/libVkLayer_v20_kms.so"
-            test -s "$CHROOT_DIR/usr/share/vulkan/implicit_layer.d/v20.json"
+            # Select the layout from the source ref. Stale installed files
+            # must never satisfy the checks for a newer checkout.
+            platform=a133
+            if [[ ! -d package/display/a133-wsi && -d package/display/v20-wsi ]]; then
+              platform=v20
+            fi
+            if [[ ${A133_NATIVE_GBM:-1} == 1 ]]; then
+              native="$CHROOT_DIR/usr/local/lib/darsos-$platform-native"
+              test -s "$native/darsos_a133_gbm.so"
+              test "$native/libpvrNULL_WSEGL.so" -ef "$native/darsos_a133_gbm.so"
+              test -s "$native/libSDL2-2.0.so.0"
+              test -x "$native/run.sh"
+              test -s "$CHROOT_DIR/etc/systemd/system/emulationstation.service.d/90-$platform-native.conf"
+            fi
+            if [[ $BUILD_EMULATORS == 1 ]]; then
+              library="libVkLayer_${platform}_kms.so"
+              manifest="$CHROOT_DIR/usr/share/vulkan/implicit_layer.d/$platform.json"
+              test -s "$CHROOT_DIR/usr/lib/aarch64-linux-gnu/$library"
+              jq -es --arg so "$library" --arg name "VK_LAYER_DARSOS_${platform}_kms" \
+                'length == 1 and .[0].layer.library_path == $so and .[0].layer.name == $name' "$manifest" >/dev/null
+            fi
           fi
 
       - name: Prepare the boot chain and the partition table
