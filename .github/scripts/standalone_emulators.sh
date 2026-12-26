@@ -71,8 +71,8 @@ if [ -f "$ROOT/scripts/utils.sh" ]; then
     for entry in "${EMULATORS[@]}"; do
         case "${entry%%|*}" in
             retroarch32) [ "$SOFTWARE_32BIT" = 1 ] || continue ;;
-            dolphin) [ "$USE_DRM" = 1 ] || continue ;;
-            ppsspp) [ "$USE_SDL3" = 1 ] || continue ;;
+            dolphin) [[ $USE_DRM == 1 && ${A133_KMS_ONLY:-0} == 0 ]] || continue ;;
+            ppsspp) [[ $USE_SDL3 == 1 || ${A133_KMS_ONLY:-0} == 1 ]] || continue ;;
             emulationstation)
                 entry="${entry/package\/emulationstation\/emulationstation|/${ES_BIN#"$ROOT"/}|}"
                 entry="${entry/package\/emulationstation\/build|/${ES_BUILD_DIR#"$ROOT"/}|}"
@@ -155,6 +155,9 @@ common_inputs() { # what every standalone emulator is built against
         if [[ ! -d "$ROOT/devices/$SOC/common" ]]; then sdl2="devices/$SOC/sdl2"; fi
         profile=$(realpath --relative-to="$ROOT" "${EMULATOR_PROFILE:-$DEVICE_DIR/device.sh}")
         input_files "devices/$SOC/soc.sh $profile ${profile%/*}/patches $sdl2 package/display/darsos_panel.h"
+        if [[ ${A133_KMS_ONLY:-0} == 1 ]]; then
+            input_files "devices/a133/common/kms.sh devices/a133/common/kms/build-sdl2.sh devices/a133/common/kms/sdl2-v20-kms.patch"
+        fi
     fi
     echo "$FORMAT"
 }
@@ -181,6 +184,9 @@ emulator_id() { # <table line>
     IFS='|' read -r script outputs _ fetch extra <<<"${1#*|}"
     {
         script_inputs "$script"
+        if [[ ${A133_KMS_ONLY:-0} == 1 && $script == package/ppsspp/build-2021.sh ]]; then
+            input_files "devices/a133/common/kms/ppsspp-2021-sdl2.patch"
+        fi
         fetch_pins "$fetch"
         input_files "$extra"
         common_inputs
@@ -311,7 +317,11 @@ build_emulators() {
             echo "::endgroup::"
             continue
         fi
-        if (( built == 0 )); then asset_snapshot=$(fetch_assets) || return 1; fi
+        # cache_release.sh reads the dynamically scoped snapshot.
+        if (( built == 0 )); then
+            # shellcheck disable=SC2034
+            asset_snapshot=$(fetch_assets) || return 1
+        fi
         built=$((built + 1))
         start=$SECONDS
         # The objects of an earlier build of this emulator, whatever its

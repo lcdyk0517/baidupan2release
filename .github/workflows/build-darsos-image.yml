@@ -137,6 +137,7 @@ jobs:
             /scripts/*.sh
             /devices/*/*.sh
             /devices/*/common/defaults.sh
+            /devices/a133/common/kms.sh
             /devices/a133/common/powkiddy/dfs.sh
             /devices/*/common/trimui/profile.sh
             /devices/*/*/device.sh
@@ -157,6 +158,8 @@ jobs:
             (
               export DARSOS_DEVICE="$device"
               source target/scripts/utils.sh
+              # DEVICE is assigned by the target device profile.
+              # shellcheck disable=SC2153
               [[ "$DEVICE" == "$device" && "$SOC" == "${device%%-*}" ]]
               [[ "$BUILD_SOFTWARE" == 1 && "$BUILD_EMULATORS" == 1 ]]
               export CACHE_TAG="darsos-core-cache-$SOC"
@@ -205,6 +208,8 @@ jobs:
               echo
               jq -r '.[] | "- \(.device) — \(.image)"' <<<"$TARGETS"
               echo
+              # Preserve the literal Markdown code spans in the draft.
+              # shellcheck disable=SC2016
               echo 'Download the files for one device. For split images, put all parts in one directory and run `7z x IMAGE.xz.7z.001` first. Then run `xz -dk IMAGE.xz`, replacing IMAGE with the filename above.'
             } > "$notes"
             id=$(gh api -X POST "$api" -f "tag_name=$tag" -f "name=dArsOS #$GITHUB_RUN_NUMBER" \
@@ -368,6 +373,24 @@ jobs:
 
       - name: Set up build environment
         uses: ./ci/.github/actions/darsos-setup
+
+      - name: Build and install the A133 display stack for this panel
+        if: startsWith(matrix.device, 'a133-')
+        working-directory: a527-debian
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/utils.sh
+          # Earlier source revisions use the original fbdev stack.
+          if [[ ${A133_KMS_ONLY:-0} == 1 ]]; then
+            bash scripts/install_a133_display.sh
+            native="$CHROOT_DIR/usr/local/lib/darsos-v20-native"
+            test -s "$native/darsos_a133_gbm.so"
+            test "$native/libpvrNULL_WSEGL.so" -ef "$native/darsos_a133_gbm.so"
+            test -s "$native/libSDL2-2.0.so.0"
+            test -s "$CHROOT_DIR/usr/lib/aarch64-linux-gnu/libVkLayer_v20_kms.so"
+            test -s "$CHROOT_DIR/usr/share/vulkan/implicit_layer.d/v20.json"
+          fi
 
       - name: Prepare the boot chain and the partition table
         working-directory: a527-debian
